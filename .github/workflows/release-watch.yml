@@ -1,0 +1,61 @@
+name: Release watch
+
+# Yeni bir AnimeciX release'i yayınlandığında Arch paket repo build'ini
+# otomatik tetikler. Asıl derleme/imzalama build.yml içindedir.
+on:
+  schedule:
+    - cron: "*/10 * * * *"
+  workflow_dispatch:
+
+permissions:
+  actions: write
+  contents: read
+
+concurrency:
+  group: release-watch
+  cancel-in-progress: false
+
+jobs:
+  watch:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Son release ile yayındaki sürümü karşılaştır
+        id: check
+        run: |
+          set -euo pipefail
+          TAG=$(curl -fsSLI -o /dev/null -w '%{url_effective}' \
+            https://github.com/veilzon/animecix-linux/releases/latest | sed 's#.*/tag/##')
+          CURRENT=$(curl -fsSL https://veilzon.github.io/animecix-arch/version.txt 2>/dev/null || true)
+          echo "latest=$TAG current=$CURRENT"
+          if [ -n "$TAG" ] && [ "$TAG" != "$CURRENT" ]; then
+            echo "needed=true" >> "$GITHUB_OUTPUT"
+            echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          else
+            echo "needed=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Derleme zaten sırada mı?
+        id: busy
+        if: steps.check.outputs.needed == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          STATUS=$(gh run list -R "$GITHUB_REPOSITORY" --workflow build.yml \
+            --limit 1 --json status --jq '.[0].status // ""')
+          echo "build_status=$STATUS"
+          case "$STATUS" in
+            queued|in_progress|requested|waiting|pending)
+              echo "busy=true" >> "$GITHUB_OUTPUT"
+              ;;
+            *)
+              echo "busy=false" >> "$GITHUB_OUTPUT"
+              ;;
+          esac
+
+      - name: Arch build'ini tetikle
+        if: steps.check.outputs.needed == 'true' && steps.busy.outputs.busy != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.check.outputs.tag }}
+        run: gh workflow run build.yml -R "$GITHUB_REPOSITORY" -f tag="$TAG"
